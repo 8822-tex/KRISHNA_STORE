@@ -540,6 +540,58 @@ app.get("/api/orders", requireAdmin, async (req, res) => {
     }
 });
 
+// CUSTOMER ORDER TRACKING (PUBLIC)
+// Customer must provide MongoDB Order ID and phone number.
+app.post("/api/orders/track", async (req, res) => {
+    try {
+        const { orderId, phone } = req.body;
+
+        if (
+            typeof orderId !== "string" ||
+            !/^[a-fA-F0-9]{24}$/.test(orderId.trim()) ||
+            typeof phone !== "string" ||
+            !phone.trim()
+        ) {
+            return res.status(400).json({
+                message: "Please provide a valid Order ID and phone number"
+            });
+        }
+
+        const order = await Order.findOne({
+            _id: orderId.trim(),
+            phone: phone.trim()
+        }).select(
+            "_id customer items total status createdAt updatedAt"
+        );
+
+        if (!order) {
+            return res.status(404).json({
+                message: "Order not found. Please check your Order ID and phone number."
+            });
+        }
+
+        res.json({
+            message: "Order found successfully",
+            order: {
+                orderId: order._id,
+                customer: order.customer,
+                items: order.items,
+                total: order.total,
+                status: order.status,
+                createdAt: order.createdAt,
+                updatedAt: order.updatedAt
+            }
+        });
+
+    } catch (error) {
+        console.error("Order Tracking Error:", error);
+
+        res.status(500).json({
+            message: "Unable to track order right now"
+        });
+    }
+});
+
 // UPDATE ORDER STATUS (ADMIN ONLY)
 app.put(
     "/api/orders/:id/status",

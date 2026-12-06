@@ -11,11 +11,20 @@ const cloudinary = require("cloudinary").v2;
 
 const Product = require("./models/Product");
 const Order = require("./models/Order");
+const Customer = require("./models/Customer");
+
+const {
+    router: customerAuthRoutes,
+    requireCustomer
+} = require("./routes/customerAuth");
 
 const app = express();
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
+
+// CUSTOMER AUTH ROUTES
+app.use("/api/customers", customerAuthRoutes);
 
 // SECURITY CONFIGURATION
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -54,6 +63,7 @@ const uploadProductImage = (req, res, next) => {
                 message: error.message
             });
         }
+
         next();
     });
 };
@@ -87,6 +97,17 @@ function requireAdmin(req, res, next) {
             message: "Invalid or expired login. Please login again."
         });
     }
+}
+
+// PHONE VERIFICATION REQUIRED FOR ORDERS
+function requireVerifiedPhone(req, res, next) {
+    if (!req.customer || !req.customer.phoneVerified) {
+        return res.status(403).json({
+            message: "Please verify your phone number before placing an order."
+        });
+    }
+
+    next();
 }
 
 // UPLOAD IMAGE TO CLOUDINARY
@@ -183,6 +204,7 @@ app.get("/api/products", async (req, res) => {
     try {
         const products = await Product.find();
         res.json(products);
+
     } catch (error) {
         res.status(500).json({
             message: error.message
@@ -210,9 +232,13 @@ app.post(
                 !name.trim() ||
                 !Number.isFinite(Number(price)) ||
                 Number(price) < 0 ||
-                (stock !== undefined &&
-                    (!Number.isInteger(Number(stock)) ||
-                    Number(stock) < 0))
+                (
+                    stock !== undefined &&
+                    (
+                        !Number.isInteger(Number(stock)) ||
+                        Number(stock) < 0
+                    )
+                )
             ) {
                 return res.status(400).json({
                     message: "Valid product details are required"
@@ -264,8 +290,12 @@ app.put("/api/products/:id", requireAdmin, async (req, res) => {
         }
 
         const allowedFields = [
-            "name", "price", "description",
-            "image", "category", "stock"
+            "name",
+            "price",
+            "description",
+            "image",
+            "category",
+            "stock"
         ];
 
         const updates = {};
@@ -284,8 +314,10 @@ app.put("/api/products/:id", requireAdmin, async (req, res) => {
 
         if (
             updates.name !== undefined &&
-            (typeof updates.name !== "string" ||
-            !updates.name.trim())
+            (
+                typeof updates.name !== "string" ||
+                !updates.name.trim()
+            )
         ) {
             return res.status(400).json({
                 message: "Product name is required"
@@ -388,141 +420,142 @@ app.delete("/api/products/:id", requireAdmin, async (req, res) => {
     }
 });
 
-// PLACE ORDER (PUBLIC)
-app.post("/api/orders", async (req, res) => {
-    const updatedProducts = [];
+// PLACE ORDER
+// CUSTOMER LOGIN + VERIFIED PHONE REQUIRED
+app.post(
+    "/api/orders",
+    requireCustomer,
+    requireVerifiedPhone,
+    async (req, res) => {
+        const updatedProducts = [];
 
-    try {
-        const {
-            customer,
-            phone,
-            address,
-            items
-        } = req.body;
+        try {
+            const { address, items } = req.body;
 
-        if (
-            !customer ||
-            !phone ||
-            !address ||
-            !Array.isArray(items) ||
-            items.length === 0
-        ) {
-            return res.status(400).json({
-                message: "Please provide complete order details"
-            });
-        }
-
-        const quantities = {};
-
-        for (const item of items) {
             if (
-                !Number.isInteger(item.id) ||
-                !Number.isInteger(item.quantity) ||
-                item.quantity < 1
+                typeof address !== "string" ||
+                !address.trim() ||
+                !Array.isArray(items) ||
+                items.length === 0
             ) {
                 return res.status(400).json({
-                    message: "Invalid product or quantity"
+                    message: "Please provide a valid delivery address and items"
                 });
             }
 
-            quantities[item.id] =
-                (quantities[item.id] || 0) + item.quantity;
-        }
+            const quantities = {};
 
-        const orderItems = [];
+            for (const item of items) {
+                if (
+                    !Number.isInteger(item.id) ||
+                    !Number.isInteger(item.quantity) ||
+                    item.quantity < 1
+                ) {
+                    return res.status(400).json({
+                        message: "Invalid product or quantity"
+                    });
+                }
 
-        for (const [id, quantity] of Object.entries(quantities)) {
-            const product = await Product.findOne({
-                id: Number(id)
-            });
+                quantities[item.id] =
+                    (quantities[item.id] || 0) + item.quantity;
+            }
 
-            if (!product) {
-                return res.status(400).json({
-                    message: "Product not found"
+            const orderItems = [];
+
+            for (const [id, quantity] of Object.entries(quantities)) {
+                const product = await Product.findOne({
+                    id: Number(id)
+                });
+
+                if (!product) {
+                    return res.status(400).json({
+                        message: "Product not found"
+                    });
+                }
+
+                if (product.stock < quantity) {
+                    return res.status(400).json({
+                        message: `Not enough stock for ${product.name}. Available: ${product.stock}`
+                    });
+                }
+
+                orderItems.push({
+                    id: product.id,
+                    name: product.name,
+                    price: product.price,
+                    quantity
                 });
             }
 
-            if (product.stock < quantity) {
-                return res.status(400).json({
-                    message: `Not enough stock for ${product.name}. Available: ${product.stock}`
-                });
-            }
+            const total = orderItems.reduce(
+                (sum, item) => sum + item.price * item.quantity,
+                0
+            );
 
-            orderItems.push({
-                id: product.id,
-                name: product.name,
-                price: product.price,
-                quantity
-            });
-        }
+            for (const item of orderItems) {
+                const result = await Product.updateOne(
+                    {
+                        id: item.id,
+                        stock: { $gte: item.quantity }
+                    },
+                    {
+                        $inc: { stock: -item.quantity }
+                    }
+                );
 
-        const total = orderItems.reduce(
-            (sum, item) => sum + item.price * item.quantity,
-            0
-        );
+                if (result.modifiedCount !== 1) {
+                    for (const updated of updatedProducts) {
+                        await Product.updateOne(
+                            { id: updated.id },
+                            { $inc: { stock: updated.quantity } }
+                        );
+                    }
 
-        for (const item of orderItems) {
-            const result = await Product.updateOne(
-                {
+                    updatedProducts.length = 0;
+
+                    return res.status(400).json({
+                        message: `Stock changed. Please try again for ${item.name}`
+                    });
+                }
+
+                updatedProducts.push({
                     id: item.id,
-                    stock: { $gte: item.quantity }
-                },
-                {
-                    $inc: { stock: -item.quantity }
-                }
-            );
-
-            if (result.modifiedCount !== 1) {
-                for (const updated of updatedProducts) {
-                    await Product.updateOne(
-                        { id: updated.id },
-                        { $inc: { stock: updated.quantity } }
-                    );
-                }
-
-                updatedProducts.length = 0;
-
-                return res.status(400).json({
-                    message: `Stock changed. Please try again for ${item.name}`
+                    quantity: item.quantity
                 });
             }
 
-            updatedProducts.push({
-                id: item.id,
-                quantity: item.quantity
+            const order = new Order({
+                customerId: req.customer._id,
+                customer: req.customer.name,
+                phone: req.customer.phone,
+                address: address.trim(),
+                items: orderItems,
+                total
+            });
+
+            const savedOrder = await order.save();
+
+            res.status(201).json({
+                message: "Order placed successfully!",
+                order: savedOrder
+            });
+
+        } catch (error) {
+            for (const updated of updatedProducts) {
+                await Product.updateOne(
+                    { id: updated.id },
+                    { $inc: { stock: updated.quantity } }
+                );
+            }
+
+            console.error("Order Error:", error);
+
+            res.status(500).json({
+                message: "Unable to place order"
             });
         }
-
-        const order = new Order({
-            customer,
-            phone,
-            address,
-            items: orderItems,
-            total
-        });
-
-        const savedOrder = await order.save();
-
-        res.status(201).json({
-            message: "Order placed successfully!",
-            order: savedOrder
-        });
-
-    } catch (error) {
-        for (const updated of updatedProducts) {
-            await Product.updateOne(
-                { id: updated.id },
-                { $inc: { stock: updated.quantity } }
-            );
-        }
-
-        console.error("Order Error:", error);
-
-        res.status(500).json({
-            message: error.message
-        });
     }
-});
+);
 
 // GET ALL ORDERS (ADMIN ONLY)
 app.get("/api/orders", requireAdmin, async (req, res) => {
@@ -541,7 +574,7 @@ app.get("/api/orders", requireAdmin, async (req, res) => {
 });
 
 // CUSTOMER ORDER TRACKING (PUBLIC)
-// Customer must provide MongoDB Order ID and phone number.
+// Kept for existing and older orders.
 app.post("/api/orders/track", async (req, res) => {
     try {
         const { orderId, phone } = req.body;
@@ -644,35 +677,35 @@ app.put(
 
 // DATABASE CONNECTION
 mongoose.connect(process.env.MONGO_URI)
-.then(async () => {
-    console.log("MongoDB Connected Successfully!");
+    .then(async () => {
+        console.log("MongoDB Connected Successfully!");
 
-    const existingProduct = await Product.findOne({
-        id: 1001
-    });
-
-    if (!existingProduct) {
-        await Product.create({
-            id: 1001,
-            name: "Wireless Headphones",
-            price: 999,
-            description: "Test product",
-            category: "Electronics",
-            stock: 10
+        const existingProduct = await Product.findOne({
+            id: 1001
         });
 
-        console.log("Test Product Added Successfully!");
-    } else {
-        console.log("Test Product Already Exists!");
-    }
+        if (!existingProduct) {
+            await Product.create({
+                id: 1001,
+                name: "Wireless Headphones",
+                price: 999,
+                description: "Test product",
+                category: "Electronics",
+                stock: 10
+            });
 
-    const PORT = process.env.PORT || 3000;
+            console.log("Test Product Added Successfully!");
+        } else {
+            console.log("Test Product Already Exists!");
+        }
 
-    app.listen(PORT, () => {
-        console.log(`Server running on port ${PORT}`);
+        const PORT = process.env.PORT || 3000;
+
+        app.listen(PORT, () => {
+            console.log(`Server running on port ${PORT}`);
+        });
+
+    })
+    .catch(error => {
+        console.log("MongoDB Error:", error.message);
     });
-
-})
-.catch(error => {
-    console.log("MongoDB Error:", error.message);
-});
